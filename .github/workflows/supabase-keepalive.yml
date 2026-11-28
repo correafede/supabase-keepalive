@@ -36,6 +36,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Restore the project if it is paused
+        id: restore
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           PROJECT_REF: rovsbafnldavsewobdoa
@@ -46,10 +47,24 @@ jobs:
           fi
           api="https://api.supabase.com/v1/projects/$PROJECT_REF"
           auth="Authorization: Bearer $SUPABASE_ACCESS_TOKEN"
-          get_status() { curl -s -H "$auth" "$api" | jq -r '.status // "UNKNOWN"'; }
 
-          status=$(get_status)
-          echo "Project status: $status"
+          # Sets $status. If the Management API call itself fails (expired or
+          # revoked token, outage), skip the paused check instead of waiting
+          # 20 minutes: the database pings below must still run. A final step
+          # then fails the run so the broken token gets noticed.
+          check_status() {
+            code=$(curl -s -o status.json -w "%{http_code}" -H "$auth" "$api")
+            if [ "$code" != "200" ]; then
+              echo "::warning::Supabase Management API returned HTTP $code (is SUPABASE_ACCESS_TOKEN expired or revoked?); skipping the paused check"
+              cat status.json; echo
+              echo "api_failed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            status=$(jq -r '.status // "UNKNOWN"' status.json)
+            echo "Project status: $status"
+          }
+
+          check_status
           if [ "$status" = "INACTIVE" ]; then
             echo "::warning::Project was paused; restoring it"
             code=$(curl -s -o restore.json -w "%{http_code}" -X POST -H "$auth" "$api/restore")
@@ -61,8 +76,7 @@ jobs:
           for i in $(seq 1 60); do
             [ "$status" = "ACTIVE_HEALTHY" ] && break
             sleep 20
-            status=$(get_status)
-            echo "Project status: $status"
+            check_status
           done
           [ "$status" = "ACTIVE_HEALTHY" ] || { echo "::error::Project is not healthy ($status)"; exit 1; }
 
@@ -113,3 +127,9 @@ jobs:
             git commit -m "Heartbeat: keep scheduled workflow enabled"
             git push
           fi
+
+      - name: Flag a broken Supabase access token
+        if: steps.restore.outputs.api_failed == 'true'
+        run: |
+          echo "::error::The database was pinged, but the Supabase Management API call failed, so a paused project would not be restored. Replace the SUPABASE_ACCESS_TOKEN secret with a new token."
+          exit 1
